@@ -12,11 +12,17 @@
 *
 * All calls assume >F000 is used as WS
 *
+* Controller types (DCCTYP): >0000 MYARC, >0002 CorComp, >0004 TI,
+*  >0006 MYARC HFDC (HDC9234). The HFDC hooks (XSIDE0, XSIDE1, XDENS0,
+*  XDENS1, HFSIDE, HFDENS, HFBUF, BLWP @BUSY after reading sector 0)
+*  are harmless for the other controllers.
+*
        DEF  READ,WRITE,FORMAT
        DEF  SECLI,SECLO,GPI,GPO
        DEF  SETUP,WREG,RREG
        DEF  BREAD,BWRITE,SECCAL,SADDR
        DEF  SSEC,SNUM,SLEN,SDEV,NUMTRK
+       DEF  HFSIDE,HFDENS,HFBUF       Myarc HFDC (HDC9234) support
        REF  INDRV,OUTDRV,MEMMAP,PAGES
        REF  INMEM,SIDES,DENS,TRACKS
        REF  ILACEI,SKEWI,VERIFY,SEC0
@@ -28,7 +34,7 @@
        REF  GETDEN,ERROR,DCCTYP
        REF  STEPB,INSI,INSO
        REF  TRKDRV,MOVE1,MOVE
-       REF  MOVER,VERPAG,BUSYND
+       REF  MOVER,VERPAG,BUSYND,BUSY
 *
 * Memory usage of pad RAM:
 *  >F000 - >F01F main workspace
@@ -64,6 +70,8 @@ DOFORM DATA >0000             Actually do the format, or just set up
 FTABLN DATA >0000             Length of format table
 CPWRS1 DATA >0000
 CPWRS2 DATA >0000
+HFBUF  DATA >0000             HFDC: CPU buffer of the side being formatted
+FDDUMY DATA >0000             HFDC: dummy FDC track register
 *
 * BYTE
 *  Constant
@@ -89,6 +97,8 @@ FORYET BYTE >00
 SKEWIX BYTE >00
 SKEWOX BYTE >00
 SVPAG  BYTE >00
+HFSIDE BYTE >00               HFDC: current side (0 or 1)
+HFDENS BYTE >02               HFDC: current density (1=single, 2=double)
 *
        EVEN
 *
@@ -119,22 +129,27 @@ SECLIS BSS  19                18 sec/trk+eof flag
 SIDE0  SBZ  2                 Side 0, MYARC
        SBZ  7                 Side 0, CorComp
        SBZ  7                 Side 0, TI
+       NOP                    Side 0, HFDC (done by XSIDE0)
 *
 SIDE1  SBO  2                 Side 1, MYARC
        SBO  7                 Side 1, CorComp
        SBO  7                 Side 1, TI
+       NOP                    Side 1, HFDC (done by XSIDE1)
 *
 DENS0  SBO  3                 Single density, MYARC
        SBO  10                Single density, CorComp
        NOP                    TI has no density
+       NOP                    Single density, HFDC (done by XDENS0)
 *
 DENS1  SBZ  3                 Double density, MYARC
        SBZ  10                Double density, CorComp
        NOP                    TI has no density
+       NOP                    Double density, HFDC (done by XDENS1)
 *
 FDTRAD DATA >DF03             Track write address, MYARC
        DATA >DFFA             Track write address, CorComp
        DATA >DFFA             Track write address, TI
+       DATA FDDUMY            HFDC has no track register
 *
 SETUP  LI   R1,DCCTYP
        MOV  @SIDE0(R1),@SIDE0
@@ -142,6 +157,24 @@ SETUP  LI   R1,DCCTYP
        MOV  @DENS0(R1),@DENS0
        MOV  @DENS1(R1),@DENS1
        MOV  @FDTRAD(R1),@FDTRAD
+       RT
+*
+* BL @XSIDE0/XSIDE1/XDENS0/XDENS1   select side or density
+*  Executes the controller's CRU instruction and also records the
+*  choice in HFSIDE/HFDENS for the HFDC, whose HDC9234 takes the
+*  head and density from its registers rather than from CRU bits.
+*  Regs: R11 only
+XSIDE0 X    @SIDE0
+       MOVB @H00,@HFSIDE
+       RT
+XSIDE1 X    @SIDE1
+       MOVB @H01,@HFSIDE
+       RT
+XDENS0 X    @DENS0
+       MOVB @H01,@HFDENS
+       RT
+XDENS1 X    @DENS1
+       MOVB @H02,@HFDENS
        RT
 *
 * BL   @GPI or GPO   for input and output
@@ -196,8 +229,8 @@ GP01   CB   *R0+,@H01         Sector 1?
        CLR  R0                Read sector 0
        LI   R1,SEC0
        BLWP @RSEC
+       BLWP @BUSY             Wait until sector 0 is in memory
        BL   @FIXSC0           Fix sector 0
-       BLWP @BUSYND
 *    read skew
 GP01A  BLWP @STEP             To track 1
        SBZ  0                 Turn the card off
@@ -284,8 +317,12 @@ READ   LIMI 0                 Turn interrupts off
 *   adjust skew to compensate for track-to-track delay time
        MOVB @H02,@INSKEW+1    For Single Density disks
        CB   @DENS,@H01        Single density?
-       JEQ  READ1             Yes
+       JEQ  READ0             Yes
        AB   @H01,@INSKEW+1    Adjust it, then
+READ0  LI   R0,DCCTYP
+       CI   R0,6              HFDC?
+       JNE  READ1             No
+       AB   @H02,@INSKEW+1    Time to copy its buffer RAM to memory
 *   get sector list buffer memory for one track, one side
 READ1  MOVB @SECTRK,R0        Get sectors/track
        SRL  R0,8              To LSBy
@@ -397,7 +434,7 @@ XDP1   MOVB R8,*R0            Set that, too
        MOV  R6,R2             restore r2
        MOVB *R9,@MAPPER+4
        MOVB @1(R9),@MAPPER+5
-RDP1   X    @SIDE0            Select side 0
+RDP1   BL   @XSIDE0           Select side 0
        CLR  R6                Side 0
        MOV  R5,R13            Pointer for side 0
 *  decide if we should prepare format table or not
@@ -433,7 +470,9 @@ WDP4   MOVB R7,R1             Track number
 RDP2   CI   R14,RREG          Reading?
        JEQ  RDP3              Yes
 RDP2A  MOV  @FTABLN,R1        Get length
+       MOV  R8,@HFBUF         HFDC: data for this side, to preload
        BLWP @WTRK             Write track
+       CLR  @HFBUF
        MOV  @D3,@RETRY        set retry counter in case of verify
 *
 RDP3   BL   @RALLSC           Read/Write all sectors on that track
@@ -489,7 +528,7 @@ RDP4A  AB   @SECTRK,R8        Increment sector buffer
        SETO R6                Side 1
        LI   R0,>4000          Format table for side 1 (in case we're
        BLWP @BUSYND                                    writing)
-       X    @SIDE1            Select side 1
+       BL   @XSIDE1           Select side 1
        JMP  RDP2
 * just did side 1
 RDP7   A    @SKEWX,R13        Add skew for next track, side 1
@@ -737,9 +776,9 @@ FT05   MOVB @HFF,@SECLO(R2)   Write the trailing >FF
        LI   R0,FTAB
        CB   @DENS,@H02
        JEQ  FT05A             Double density
-       X    @DENS0            Single density
+       BL   @XDENS0           Single density
        JMP  FT06
-FT05A  X    @DENS1            Double density
+FT05A  BL   @XDENS1           Double density
 FT06   MOV  *R0+,R1
        JNE  FT07              not 0
        LI   R0,3              Illegal parameters error
@@ -827,7 +866,7 @@ FT15   MOVB *R9+,R6           Get byte
        INV  R6                Invert
        MOV  @FMSGP,R5         Pointer to message byte
        MOVB R6,*R5
-       X    @SIDE0
+       BL   @XSIDE0
 *LI R0,500
 *DEC R0
 *JNE $-2
@@ -835,7 +874,7 @@ FT15   MOVB *R9+,R6           Get byte
        BLWP @WTRK             Write track
        CB   @SIDES,@H02
        JNE  FT18
-       X    @SIDE1
+       BL   @XSIDE1
 *LI R0,500
 *DEC R0
 *JNE $-2
