@@ -1,0 +1,108 @@
+*** HFDC/E ***
+
+MYARC Hard and Floppy Disk Controller (HFDC) driver for HyperCopy.
+Controller chip: Standard Microsystems HDC9234 Universal Disk Controller.
+
+REQUIREMENTS:
+  - HFDC at CRU base >1100, running under MDOS.
+  - The 32K RAM upgrade on the HFDC. MDOS uses buffer RAM pages 8-15 (the
+    standard 8K); HyperCopy uses pages 16-31 (DMA >4000->7FFF). On an 8K
+    card, SELDRV stops with a hardware error before touching the disk.
+  - Tracks and step rate per floppy come from the HFDC DIP switches, read
+    by RSETDS the same way MDOS reads them.
+
+BUILDING:
+  Assemble HFDC/S like MYARC/S and link with BATHF (DEFAULTS, MENU, HFDC,
+  DISK, INPUT, CONFIG, CAT, TITLE), which saves HC-HF. DISK/S must be the
+  version with the HFDC hooks (DCCTYP >0006).
+
+DEFINITIONS (same as MYARC/E unless noted):
+       BLWP @SVMEM            Save >F040->F0FF memory.
+       BLWP @RSMEM            Copy any sectors read but not yet copied to
+                                  memory, then restore >F040->F0FF memory.
+                                  Card off and motor strobe off on exit.
+       BLWP @SETR             Prepare for read sector.
+       BLWP @SETW             Prepare for write sector. Copies sectors read
+                                  so far to memory (needed by verify).
+       BLWP @SETI             Prepare for write track. Same as SETW.
+       BLWP @TRK00            Steps drive out to track 0, side 0. CRU off
+                                  on exit.
+       BL   @RSETDS           Resets the HDC9234, reads the DIP switches
+                                  into TRKDRV and the step rate table.
+                                  CRU off on exit. Only R12 changed.
+       BLWP @STEP             Steps drive in (towards track 79). If 40
+                                  track disk, 80 track drive; will
+                                  double step. Copies sectors read so far
+                                  to memory first.
+       BLWP @STEPB            Same as BLWP @STEP.
+       BL   @SELDRV           Selects disk drive. Updates MDOS LSTDRV.
+                                  Starts the motor (waits for it to come
+                                  up to speed if it was off).
+                                  In:  R1 = disk drive (word, 1-4)
+       BLWP @SEEK             Seeks from track to track. CRU off on exit.
+                                  Updates TRAK.
+                                  In:  MSBy R0 = current track number
+                                       MSBy R1 = new track number
+       BSS  TRKDRV >0004      Tracks per drive (>28 or >50 each byte).
+       EQU  DCCTYP >0006      Disk controller type.
+                                  >0000 = MYARC Floppy Disk Controller
+                                  >0002 = CorComp Floppy Disk Controller
+                                  >0004 = TI Disk Controller
+                                  >0006 = MYARC HFDC (HDC9234)
+       BL   @MOVE             Move bytes. (as MYARC/E)
+       BL   @MOVE1            Move bytes. (as MYARC/E)
+       BL   @MOVE2            Move bytes. (as MYARC/E)
+       BL   @MOVER            Move bytes. (as MYARC/E)
+       BLWP @RSEC             Read sector into HFDC buffer RAM. The data
+                                  reaches memory at the next STEP, STEPB,
+                                  SEEK, TRK00, SETW, SETI, WTRK, BUSY or
+                                  RSMEM.
+                                  In:  R0 = sector number on track (>00 -
+                                            >11)
+                                       R1 = physical CPU address
+       BLWP @WSEC             Write sector. Copies the whole side
+                                  (SECTRK sectors from R1 - R0*256) to
+                                  HFDC buffer RAM first if it is not
+                                  there yet.
+                                  In:  R0 = sector number on track (>00 -
+                                            >11)
+                                       R1 = physical CPU address
+       BLWP @WTRK             Write track. Formats the track with the
+                                  HDC9234 FORMAT TRACK command, using the
+                                  >FE,trk,side,sec,>01,>F7 ID fields of the
+                                  WD style track image in their order. If
+                                  HFBUF (DISK/S) is not 0, copies that
+                                  side's data to HFDC buffer RAM first.
+                                  In:  R0 = address of track data
+                                       R1 = length of track data
+       BLWP @RADDR            Read addresses. Builds list of sectors in
+                                  order they appear on disk after the index
+                                  hole (list is terminated with >FF). If
+                                  the list read is not complete, returns
+                                  0 to 17 (works, just not the fastest
+                                  order). CRU off on exit.
+                                  In:  R0 = physical CPU address
+       BLWP @GETDEN           Get density. Reads an ID field in double,
+                                  then single density; sets HFDENS. CRU
+                                  off on exit.
+       BLWP @BUSY             Copies sectors read so far to memory.
+       BLWP @BUSYND           Does nothing (every HDC9234 command is
+                                  finished when its routine returns).
+       BYTE TRAK              Current track number.
+
+USED FROM DISK/S:
+       BYTE HFSIDE            Side for the next command (0 or 1).
+       BYTE HFDENS            Density (>01 single, >02 double).
+       DATA HFBUF             CPU address of the side being formatted, or 0.
+
+HFDC BUFFER RAM USED (DMA address; CPU sees it through the >5C00 window):
+       >4000->51FF            Side 0, sector n at >4000+n*>100
+       >5200->63FF            Side 1, sector n at >5200+n*>100
+       >7000->709F            ID field table for FORMAT TRACK
+  The window is set back to page 10 afterwards; MDOS remaps it before use.
+
+NOT TESTED ON HARDWARE. Points to check first on a real HFDC:
+  - RADDR reads the sector number of each ID field from HDC9234 register
+    3 after a READ ID command. If that register does not hold it, the
+    list check fails and copies still work, but more slowly.
+  - Write sector uses command >B0 and format >70, as MDOS does.

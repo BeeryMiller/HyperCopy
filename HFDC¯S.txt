@@ -1,0 +1,927 @@
+*** HFDC/S ***
+*  low level disk routines for the MYARC Hard and Floppy Disk Controller
+*  (HFDC), which uses the Standard Microsystems HDC9234 Universal Disk
+*  Controller. Same entry points as MYARC/S, CC/S and TI/S, so DISK/S
+*  drives it the same way. See HFDC/E for the definitions.
+*
+*  REQUIRES the 32K RAM upgrade on the HFDC. MDOS keeps its own HFDC
+*  data in buffer RAM pages 8-15 (the standard 8K); HyperCopy only uses
+*  pages 16-31 (DMA addresses >4000->7FFF), which exist only on a 32K card.
+*
+*  How it differs from the WD177x/WD279x/TMS9216 type controllers:
+*   - The HDC9234 moves sector data by DMA into the HFDC's own buffer RAM,
+*     never byte by byte through a data register. One track (both sides,
+*     up to 18 sectors each) is held in the card RAM:
+*        DMA >4000->51FF  side 0, sector n at >4000+n*>100
+*        DMA >5200->63FF  side 1, sector n at >5200+n*>100
+*        DMA >7000->709F  ID field table for FORMAT TRACK
+*   - Sectors read are copied from card RAM to CPU memory later ("flush"),
+*     when the head steps, when DISK/S calls SETW, SETI, BUSY or RSMEM, so
+*     no copying happens between sectors and a track still reads in one
+*     revolution per side.
+*   - Sectors to write are copied to card RAM before the track is
+*     formatted (DISK/S passes the buffer in HFBUF) or on the first WSEC
+*     of a side ("stage").
+*   - Write track: the 9234 cannot write a raw track. WTRK picks the
+*     >FE,track,side,sector,>01,>F7 ID fields out of the raw track image
+*     that DISK/S builds and gives them, in the same order (so skew and
+*     interlace are kept), to the 9234 FORMAT TRACK command.
+*   - Side and density come from HFSIDE and HFDENS (set by DISK/S), since
+*     the 9234 takes the head and density from its registers.
+*
+*  Hardware details follow the HDC9234 data sheet and the HFDC code in
+*  MDOS (HD\SECTORIO8, HD\SECTORIOW, HD\FLPPRM, HD\MAPR5, HD\EQUATES):
+*   CRU base >1100. Output bits: 0 = card on, 1 = 9234 reset (low),
+*     2 = motor strobe and data separator CD0, 3 = CD1 (and ROM page),
+*     4 = ROM page (and input select: 1 = read DIP switches),
+*     19-23 = page (0-31) of the 1K buffer RAM window at >5C00.
+*   Input bits: 0 = 9234 interrupt (command done), 2 = motor on (0=on).
+*   With page >BA at >C000 (MENU/S), the card is seen at >C000:
+*     >CFD0 read register, >CFD2 write register,
+*     >CFD4 read interrupt status, >CFD6 write command,
+*     >D000->D3FF buffer RAM page 8 (MDOS), >DC00->DFFF window.
+
+       DEF  TRK00,RSETDS
+       DEF  STEP,SETR,SETW,RSEC
+       DEF  WSEC,RADDR,SELDRV,WTRK
+       DEF  SETI,SEEK,MOVE,MOVE1
+       DEF  MOVE2,SVMEM,RSMEM
+       DEF  GETDEN,TRAK,BUSY
+       DEF  STEPB,DCCTYP,MOVER
+       DEF  TRKDRV,BUSYND,STPDRV
+       REF  TRACKS,CURDRV,ERROR,DENS
+       REF  LSTDRV,SECTRK
+       REF  HFSIDE,HFDENS,HFBUF
+
+* EQUates
+DCCTYP EQU  >0006             MYARC HFDC id
+*
+XSECWS EQU  >F020             In fast RAM
+DSKSUB EQU  >F040             Fast copy loop lives here
+MAPPER EQU  >F110
+*  HDC9234 ports (HFDC >4FD0->4FD6 seen at >CFD0)
+REDREG EQU  >CFD0             Read register (at register pointer)
+DATREG EQU  >CFD2             Write register (at register pointer)
+STSREG EQU  >CFD4             Read interrupt status (clears interrupt)
+CMDREG EQU  >CFD6             Write command
+*  HFDC buffer RAM
+HFIXA  EQU  >D000             Fixed page 8 (belongs to MDOS)
+HWINA  EQU  >DC00             1K window, page set by CRU bits 19-23
+HWCRU  EQU  >1126             CRU base of window page bits (>1100+2*19)
+HMDPG  EQU  >0A00             Page left in the window afterwards (MDOS)
+HIDTAB EQU  >7000             DMA address of format ID field table
+*  CRU bits
+*   Output
+HCARD  EQU  0                 Card on/off
+HRESET EQU  1                 9234 reset (active low)
+MOTON  EQU  2                 Motor strobe, also CD0 of data separator
+HCD1   EQU  3                 CD1 of data separator (also ROM page)
+HDIPS  EQU  4                 1 = CRU inputs read DIP switches
+*   Input
+HINT   EQU  0                 9234 interrupt (1 = command done)
+HMTO   EQU  2                 Motor on (0 = on)
+
+TRKDRV BSS  4                 Stores tracks per physical disk drive
+STPDRV BSS  4                 Step rate (MDOS values, kept for MENU/S)
+HSTPR  BSS  4                 9234 step rate code per drive (DIP switches)
+
+PADBUF BSS  >C0               Save area for >F040->F0FF
+
+BUSYWS BSS  >20               Workspace for BUSY
+HWS2   BSS  >20               Workspace for SELDRV and RSETDS helpers
+HFLWS  BSS  >20               Workspace for HFLUSH
+HSTWS  BSS  >20               Workspace for HSTAGE
+
+* DATA
+HPCNT  DATA >0000             Number of sectors waiting to be copied
+HPBAS  DATA >0000,>0000       CPU address of sector 0, per side
+HSTGV  DATA >0000,>0000       <>0 if card RAM holds the data to write
+HSTGB  DATA >0000,>0000       CPU address it was copied from, per side
+HSSIDE DATA >0000             HSTAGE: side (0 or 2)
+HSBASE DATA >0000             HSTAGE: CPU address of sector 0
+HBUFS  DATA >4000,>5200       DMA address of sector 0, per side
+
+* BYTE
+HPEND  BSS  36                Sector waiting to be copied (side*18+sec)
+HLIST  BSS  18                RADDR temporary list
+HMARK  BSS  18                RADDR check of the list
+HRIMG  BSS  10                Values for 9234 registers 0-9
+*      +0 DMA 7-0, +1 DMA 15-8, +2 DMA 23-16, +3 sector, +4 head,
+*      +5 cylinder, +6 sector count, +7 retry count/drive select bits,
+*      +8 mode, +9 interrupt/command termination
+TRAK   BYTE >00               Current track number
+HDRV   BYTE >01               Selected drive (1-4)
+HFRST  BYTE >00               <>0: next format is first after restore
+HSTEPD BYTE >00               <>0: head moved since last format
+HCHK   BYTE >00               <>0: 32K RAM test done
+HNO32  BYTE >00               <>0: no 32K RAM on the HFDC
+H00    BYTE >00
+H01    BYTE >01
+H02    BYTE >02
+H10    BYTE >10
+H28    BYTE >28
+H50    BYTE >50
+HA5    BYTE >A5               Reg 9: always 1, int on done, stop on
+*                                    write protect and write fault
+HBA    BYTE >BA               DSR page
+HF7    BYTE >F7
+HFD    BYTE >FD               Sector size multiple for 256 bytes
+HFE    BYTE >FE
+HFF    BYTE >FF
+HC01   BYTE >01               9234 Deselect drive
+HC04   BYTE >04               9234 Step in 1 cylinder
+HC06   BYTE >06               9234 Step out 1 cylinder
+HC2C   BYTE >2C               9234 Drive select, 5.25" floppy, no delay
+HC40   BYTE >40               9234 Set register pointer to 0
+HC43   BYTE >43               9234 Set register pointer to 3
+HC49   BYTE >49               9234 Set register pointer to 9
+HC50   BYTE >50               9234 Read ID (no step, no wait, no verify)
+HC5F   BYTE >5F               9234 Read sectors logical, no seek
+HC70   BYTE >70               9234 Format track, normal data mark
+HCB0   BYTE >B0               9234 Write sectors logical (as MDOS)
+HDBIT  BYTE >01,>02,>04,>08   Floppy select bits for drives 1-4
+*  Format parameters (as MDOS): gap 0, gap 1, gap 2, gap 3 (two's
+*  complement), sync size (one's complement)
+HGAPS  BYTE >FD,>E6,>F5,>E5,>F9     Single density (FM)
+HGAPD  BYTE >B0,>CE,>EA,>F4,>F3     Double density (MFM)
+       EVEN
+
+* Fast copy loop, put in fast RAM at DSKSUB by HINST
+*  In: R0 = source, R1 = destination, R2 = bytes / 16
+HFCPY  MOV  *R0+,*R1+
+       MOV  *R0+,*R1+
+       MOV  *R0+,*R1+
+       MOV  *R0+,*R1+
+       MOV  *R0+,*R1+
+       MOV  *R0+,*R1+
+       MOV  *R0+,*R1+
+       MOV  *R0+,*R1+
+       DEC  R2
+       JNE  HFCPY             (relative, so it works at DSKSUB)
+       RT
+HFCLEN EQU  $-HFCPY
+
+* Save DSKSUB - >F0FF
+SVMEM  DATA XSECWS,SVMEM1
+SVMEM1 BL   @MOVE
+       DATA DSKSUB,PADBUF,>C0
+       RTWP
+
+* Copy waiting sectors to memory, then restore DSKSUB - >F0FF
+RSMEM  DATA XSECWS,RSMEM1
+RSMEM1 BLWP @HFLUSH
+       BL   @MOVE
+       DATA PADBUF,DSKSUB,>C0
+       LI   R12,>1100
+       SBZ  MOTON             Motor strobe off, as MDOS leaves it
+       SBZ  HCARD             Card off
+       RTWP
+
+* Prepare for write track
+SETI   DATA XSECWS,SETW1
+* Prepare for read sector
+SETR   DATA XSECWS,SETR1
+SETR1  BL   @HINST
+       RTWP
+* Prepare for write sector
+SETW   DATA XSECWS,SETW1
+SETW1  BL   @HPRE             Sectors read go to memory (verify needs it)
+       BL   @HINST
+       RTWP
+
+* BUSY: sectors read go to memory. The 9234 commands are already
+*  finished when the routines return, so there is nothing else to wait for.
+BUSY   DATA BUSYWS,BUSY1
+BUSY1  BLWP @HFLUSH
+       RTWP
+* BUSYND: nothing to wait for
+BUSYND DATA BUSYWS,BUSY2
+BUSY2  RTWP
+
+* BL @RSETDS - Reset HFDC. Card off on exit. Regs: R12 (= >1100)
+RSETDS BLWP @HRSET
+       LI   R12,>1100
+       RT
+
+HRSET  DATA HWS2,HRST1
+HRST1  MOVB @HBA,@MAPPER+6    Make sure the card is mapped in
+       CLR  @HPCNT            Forget anything not yet copied
+       LI   R0,HPEND
+       LI   R1,36
+HRST2  MOVB @H00,*R0+
+       DEC  R1
+       JNE  HRST2
+       CLR  @HSTGV
+       CLR  @HSTGV+2
+       MOVB @H00,@HFSIDE      Side 0
+       LI   R12,>1100
+       SBO  HCARD
+       SBZ  HRESET            Reset the 9234
+       LI   R0,60
+       DEC  R0
+       JNE  $-2
+       SBO  HRESET
+       LI   R0,60
+       DEC  R0
+       JNE  $-2
+       SBZ  HCD1
+       SBZ  HDIPS
+       MOVB @STSREG,R0        Clear interrupt
+       MOVB @HC01,@CMDREG     Deselect drives
+       LI   R0,>4000          Short wait, no error if it never ends
+HRST3  TB   HINT
+       JEQ  HRST4
+       DEC  R0
+       JNE  HRST3
+HRST4  MOVB @STSREG,R0        Clear interrupt
+       BL   @HWRST            Window page back for MDOS
+*  Read the DIP switches: tracks and step rate per floppy (as MDOS)
+       SBO  HDIPS
+       STCR R0,8
+       SBZ  HDIPS
+       LI   R1,2              Drive 3 first ...
+       BL   @HDIP
+       LI   R1,3              ... drive 4 ...
+       BL   @HDIP
+       CLR  R1                ... drive 1 ...
+       BL   @HDIP
+       LI   R1,1              ... drive 2
+       BL   @HDIP
+       SBZ  MOTON
+       SBZ  HCARD
+       RTWP
+
+* Decode two DIP switch bits for one drive (from MDOS HD\FLPPRM)
+*  In: R0 = switches (next two in the leftmost bits), R1 = drive - 1
+*  Out: TRKDRV and HSTPR for that drive. Regs: R0, R3, R4
+HDIP   LI   R3,>2800          40 tracks
+       SLA  R0,1
+       JNC  HDIP1
+       LI   R4,>0500          16 ms
+       SLA  R0,1
+       JOC  HDIP2             40 tracks, 16 ms
+       LI   R4,>0200          80 tracks, 2 ms
+       JMP  HDIP3
+HDIP1  LI   R4,>0400          8 ms
+       SLA  R0,1
+       JOC  HDIP2             40 tracks, 8 ms
+       LI   R4,>0300          80 tracks, high density drive
+HDIP3  LI   R3,>5000          80 tracks
+HDIP2  MOVB R3,@TRKDRV(R1)
+       MOVB R4,@HSTPR(R1)
+       RT
+
+* BLWP @STEP - step in one track (two on a 40 track disk in an
+*  80 track drive). Card left on.
+STEP   DATA XSECWS,STEP1
+* BLWP @STEPB - same as STEP
+STEPB  DATA XSECWS,STEP1
+STEP1  LI   R12,>1100
+       SBO  HCARD
+       BL   @HPRE             Copy waiting sectors before DISK/S remaps
+       LI   R0,>9000
+       BL   @HPREP
+       BL   @HSEL
+       MOVB @HC04,R0          Step in
+       BL   @HCMD
+       BL   @HDBL             Double step?
+       JEQ  STEP2             No
+       MOVB @HC04,R0
+       BL   @HCMD
+STEP2  AB   @H01,@TRAK        Increment track
+       MOVB @HFF,@HSTEPD
+       RTWP
+
+* BLWP @TRK00 - restore to track 0, side 0. Card off on exit.
+*  Steps out until the drive reports track 0, as MDOS does (MDOS does not
+*  use the 9234 restore command on floppies).
+TRK00  DATA XSECWS,TRK001
+TRK001 LI   R12,>1100
+       SBO  HCARD
+       BL   @HPRE
+       MOVB @H00,@HFSIDE      Side 0
+       LI   R0,>9000
+       BL   @HPREP
+       BL   @HSEL
+       LI   R3,90             Most steps to try
+TRK002 MOVB @HC49,@CMDREG     Drive status
+       MOVB @REDREG,R0
+       ANDI R0,>1000          Track 0?
+       JNE  TRK003            Yes
+       MOVB @HC06,R0          Step out
+       BL   @HCMD
+       DEC  R3
+       JNE  TRK002
+       B    @DSRERR           Never found track 0
+TRK003 MOVB @H00,@TRAK        Track = 0
+       MOVB @HFF,@HFRST       Next format is the first after restore
+       MOVB @HFF,@HSTEPD
+       SBZ  HCARD
+       RTWP
+
+* Seek to track. Card off on exit.
+*  In:  MSBy R0 = current track number
+*       MSBy R1 = new track number
+*      Numbers not adjusted for 80 tracks
+SEEK   DATA XSECWS,SEEK1
+SEEK1  LI   R12,>1100
+       SBO  HCARD
+       BL   @HPRE
+       CLR  R4
+       CLR  R5
+       MOVB *R13,R4           Current track
+       MOVB @2(R13),R5        New track
+       MOVB R5,@TRAK
+       SWPB R4
+       SWPB R5
+       BL   @HDBL
+       JEQ  SEEK2             Not double stepping
+       SLA  R4,1              *2
+       SLA  R5,1              *2
+SEEK2  LI   R0,>9000
+       BL   @HPREP
+       BL   @HSEL
+       MOVB @HC04,R6          Step in
+       S    R4,R5             Steps to go
+       JEQ  SEEK4             None
+       JGT  SEEK3
+       NEG  R5
+       MOVB @HC06,R6          Step out
+SEEK3  MOVB R6,R0
+       BL   @HCMD
+       DEC  R5
+       JNE  SEEK3
+       MOVB @HFF,@HSTEPD
+SEEK4  SBZ  HCARD
+       RTWP
+
+* Select drive.
+*  In: R1 = drive number (word)
+*  Regs: none (R12 = >1100)
+SELDRV CI   R1,5              Over 4? (would have to be a RAMdisk)
+       JHE  SELDR1            Yes
+       BLWP @HSELD
+SELDR1 RT                     Return
+
+HSELD  DATA HWS2,HSELD1
+HSELD1 MOV  @2(R13),R1        Drive number
+       LI   R12,>1100
+       SBO  HCARD
+       MOVB @HCHK,R0          Checked for 32K RAM?
+       JNE  HSELD2            Yes
+       BL   @HCK32
+HSELD2 MOVB @HNO32,R0         32K RAM there?
+       JEQ  HSELD3            Yes
+       SBZ  HCARD
+       LI   R0,2              Hardware error
+       B    @ERROR
+HSELD3 BL   @HPRE
+       SWPB R1
+       MOVB R1,@HDRV          Selected drive
+       TB   HMTO              Motor already on?
+       SBO  MOTON             Start (or keep) motor running
+       JNE  HSELD4            It was on
+       LI   R2,50             Let it come up to speed (about 1/2 second)
+HSELD5 LI   R0,5000
+       DEC  R0
+       JNE  $-2
+       DEC  R2
+       JNE  HSELD5
+HSELD4 LI   R0,>9000
+       BL   @HPREP
+       BL   @HSEL             Select the drive
+       MOVB @HFF,@HSTEPD
+       LI   R3,LSTDRV
+       MOV  @MAPPER+4,R12     Save mapper registers
+       MOV  *R3+,@MAPPER+4    Set mapper registers
+       MOV  *R3,R0            Get address of LSTDRV
+       SETO *R0               Let MDOS worry about everything
+       MOV  R12,@MAPPER+4     Restore mapper registers
+       LI   R12,>1100         Restore CRU base
+       SBZ  HCARD
+       RTWP
+
+* Test for the 32K RAM upgrade. On an 8K card, page 16 is the same RAM
+*  as page 8 (MDOS's fixed page at >D000). The byte changed is put back
+*  at once (interrupts are off). Regs: R0, R2, R3, R4, R9, R10, R12
+HCK32  MOV  R11,R4
+       MOVB @HFF,@HCHK
+       LI   R9,>4000          Page 16
+       BL   @HWIN
+       MOVB *R0,R2            Save byte
+       MOVB R2,R3
+       INV  R3
+       MOVB @HFIXA,R10        Page 8 byte
+       MOVB R3,*R0            Change page 16 byte
+       CB   *R0,R3            RAM there?
+       JNE  HCK321            No
+       CB   @HFIXA,R10        Did page 8 change, too?
+       JEQ  HCK322            No, so 32K
+HCK321 MOVB @HFF,@HNO32       Not a 32K card
+HCK322 MOVB R2,*R0            Put byte back
+       BL   @HWRST
+       B    *R4
+
+* Get density. Reads an ID field in double, then single density.
+*  Sets HFDENS. Card off on exit.
+GETDEN DATA XSECWS,GDEN1
+GDEN1  LI   R12,>1100
+       SBO  HCARD
+       BL   @HPRE
+       LI   R3,3              Tries
+GDEN2  MOVB @H02,@HFDENS      Double density?
+       BL   @HRDID
+       JEQ  GDEN3             Yes
+       MOVB @H01,@HFDENS      Single density?
+       BL   @HRDID
+       JEQ  GDEN3             Yes
+       DEC  R3
+       JNE  GDEN2
+       B    @DSRERR
+GDEN3  SBZ  HCARD             We got our density set - turn card off ...
+       RTWP                   ... and return
+
+* Read address. Builds list of sectors in the order they appear on the
+*  disk after the index hole, terminated with >FF. If the list does not
+*  hold each sector 0 to n-1 exactly once, the list 0 to 17 is returned
+*  (still correct for any disk, just not the fastest order).
+*  In:  R0 = physical CPU address
+*  Card off on exit.
+RADDR  DATA XSECWS,RADDR1
+RADDR1 LI   R12,>1100
+       SBO  HCARD
+       BL   @HPRE
+       MOV  *R13,R5           Buffer
+       LI   R0,>9000
+       BL   @HPREP
+       BL   @HSEL
+       BL   @HIDX             Wait for the index hole
+       JNE  RADDR8            No index - use default list
+       CLR  R6                Count
+       LI   R7,HLIST
+RADDR2 BL   @HCDON            Data separator for this density
+       MOVB @HC50,R0          Read next ID field
+       BL   @HCMD
+       JNE  RADDR3            Error - end of list
+       MOVB @HC43,@CMDREG     Sector number of that ID field
+       MOVB @REDREG,R0
+       MOV  R6,R6             First one?
+       JEQ  RADDR9            Yes
+       CB   R0,@HLIST         Back to where we started?
+       JEQ  RADDR3            Yup
+RADDR9 MOVB R0,*R7+
+       INC  R6
+       CI   R6,18             Max is 18 sec/trk
+       JL   RADDR2
+*  check list: must be each of 0 to R6-1 once, and at least 2 sectors
+RADDR3 CI   R6,2
+       JL   RADDR8
+       LI   R0,HMARK
+       LI   R1,18
+RADDR4 MOVB @H00,*R0+
+       DEC  R1
+       JNE  RADDR4
+       LI   R7,HLIST
+       MOV  R6,R2
+RADDR5 CLR  R1
+       MOVB *R7+,R1
+       SWPB R1
+       C    R1,R6             In range?
+       JHE  RADDR8            No
+       MOVB @HMARK(R1),R0     Seen before?
+       JNE  RADDR8            Yes
+       MOVB @HFF,@HMARK(R1)
+       DEC  R2
+       JNE  RADDR5
+       LI   R7,HLIST          Good list - copy it
+RADDR6 MOVB *R7+,*R5+
+       DEC  R6
+       JNE  RADDR6
+       JMP  RADDR7
+RADDR8 CLR  R0                Default list 0 - 17
+RADDR0 MOVB R0,*R5+
+       AI   R0,>0100
+       CI   R0,>1200
+       JL   RADDR0
+RADDR7 MOVB @HFF,*R5          Flag end
+       SBZ  HCARD
+       RTWP                   And return
+
+* Read sector into card RAM. It is copied to memory later (see HFLUSH).
+*  In: R0 = sector number on track (>00 - >11)
+*      R1 = physical CPU address
+RSEC   DATA XSECWS,RSEC1
+RSEC1  LI   R12,>1100
+       SBO  HCARD
+       BL   @HSARG            R4 = sector, R6 = sector*256, R7 = base,
+*                             R8 = side*2, R9 = DMA address
+       C    R7,@HPBAS(R8)     Same buffer as sectors still waiting?
+       JEQ  RSEC2             Yes
+       BLWP @HFLUSH           No - copy those first
+       MOV  R7,@HPBAS(R8)
+RSEC2  CLR  @HSTGV(R8)        Card RAM no longer holds data to write
+       LI   R3,3              Tries
+RSEC3  LI   R0,>9000          6 retries by the 9234
+       BL   @HPREP
+       BL   @HSEL
+       BL   @HCDON
+       MOVB @HC5F,R0          Read sector
+       BL   @HCMD
+       JEQ  RSEC4             Good
+       DEC  R3
+       JNE  RSEC3
+       B    @DSRERR
+RSEC4  CLR  R6                Mark it as waiting to be copied
+       MOV  R8,R8
+       JEQ  RSEC5
+       LI   R6,18
+RSEC5  A    R4,R6
+       MOVB @HPEND(R6),R0
+       JNE  RSEC6
+       MOVB @HFF,@HPEND(R6)
+       INC  @HPCNT
+RSEC6  RTWP                   Return
+
+* Write sector from card RAM. Copies the side to card RAM first if it is
+*  not there yet.
+*  In: R0 = sector number on track (>00 - >11)
+*      R1 = physical CPU address
+WSEC   DATA XSECWS,WSEC1
+WSEC1  LI   R12,>1100
+       SBO  HCARD
+       BL   @HSARG
+       MOV  @HSTGV(R8),R3     Data in card RAM?
+       JEQ  WSEC2             No
+       C    R7,@HSTGB(R8)     From this buffer?
+       JEQ  WSEC3             Yes
+WSEC2  MOV  R8,@HSSIDE
+       MOV  R7,@HSBASE
+       BLWP @HSTAGE           Copy the side to card RAM
+WSEC3  LI   R3,2              Tries
+WSEC4  LI   R0,>F000          No retries on write
+       BL   @HPREP
+       BL   @HSEL
+       BL   @HCDON
+       MOVB @HCB0,R0          Write sector
+       BL   @HCMD
+       JEQ  WSEC5             Good
+       DEC  R3
+       JNE  WSEC4
+DSKERR B    @DSRERR           RNF, CRC, write protect, ...
+WSEC5  RTWP
+
+* Get sector arguments for RSEC and WSEC and fill HRIMG
+*  Out: R4 = sector, R6 = sector*256, R7 = CPU address of sector 0,
+*       R8 = side*2, R9 = DMA address. Regs: R0
+HSARG  CLR  R4
+       MOVB *R13,R4           Sector number
+       CI   R4,>1200          Over 17?
+       JHE  DSKERR            Can't do it
+       MOV  R4,R6             Sector * 256
+       SWPB R4
+       MOV  @2(R13),R7        Buffer address
+       S    R6,R7             Address of sector 0
+       CLR  R8                Side 0
+       MOVB @HFSIDE,R0
+       JEQ  HSRG2
+       LI   R8,2              Side 1
+HSRG2  MOV  @HBUFS(R8),R9     DMA address
+       A    R6,R9
+       SWPB R9
+       MOVB R9,@HRIMG         DMA 7-0
+       SWPB R9
+       MOVB R9,@HRIMG+1       DMA 15-8
+       MOVB @H00,@HRIMG+2     DMA 23-16
+       MOVB *R13,@HRIMG+3     Sector
+       MOVB @H01,@HRIMG+6     One sector
+       RT
+
+* Write track. Formats the track with the 9234 FORMAT TRACK command,
+*  using the ID fields found in the WD style track image.
+*  In: R0 = address of track data
+*      R1 = length of track data
+*  Uses HFBUF (from DISK/S): if not 0, the CPU address of the data for
+*  this side, which is copied to card RAM first.
+WTRK   DATA XSECWS,WTRK1
+WTRK1  LI   R12,>1100
+       SBO  HCARD
+       BLWP @HFLUSH           Sectors read go to memory
+       MOV  @HFBUF,R7         Data for this side?
+       JEQ  WTRK0             No
+       CLR  R8
+       MOVB @HFSIDE,R0
+       JEQ  WTRKA
+       LI   R8,2
+WTRKA  MOV  R8,@HSSIDE
+       MOV  R7,@HSBASE
+       BLWP @HSTAGE           Copy it to card RAM while we can
+WTRK0  MOV  *R13,R5           Track image
+       MOV  @2(R13),R6        Length
+       AI   R6,-5             Last place an ID field can start
+       LI   R9,HIDTAB         Build ID table in card RAM
+       BL   @HWIN
+       MOV  R0,R2             Table pointer
+       CLR  R3                Sector count
+WTRK2  MOV  R6,R6             Any more?
+       JLT  WTRK5
+       JEQ  WTRK5
+       CB   *R5,@HFE          ID address mark?
+       JNE  WTRK4
+       CB   @4(R5),@H01       Sector length 256?
+       JNE  WTRK4
+       CB   @5(R5),@HF7       CRC flag?
+       JNE  WTRK4
+       CB   @HFDENS,@H01      Single density?
+       JEQ  WTRK3             Yes - no ident byte
+       MOVB @HFE,*R2+         Ident byte
+WTRK3  MOVB @1(R5),*R2+       Track
+       MOVB @2(R5),*R2+       Side
+       MOVB @3(R5),*R2+       Sector
+       MOVB @H01,*R2+         Sector size (256)
+       AI   R5,5
+       AI   R6,-5
+       INC  R3
+       CI   R3,32
+       JL   WTRK2
+       JMP  WTRK5
+WTRK4  INC  R5
+       DEC  R6
+       JMP  WTRK2
+WTRK5  BL   @HWRST
+       MOV  R3,R3             Found any?
+       JNE  WTRK8             Yes
+       B    @DSRERR
+WTRK8  EQU  $
+       MOVB @HSTEPD,R0        Head moved?
+       JEQ  WTRK6             No
+       MOVB @H00,@HSTEPD
+       LI   R0,7500           Head settle time (about 15 ms)
+       DEC  R0
+       JNE  $-2
+WTRK6  BL   @HFMT             Format
+       MOVB @HFRST,R0         First format after restore?
+       JEQ  WTRK7             No
+       MOVB @H00,@HFRST
+       BL   @HFMT             MDOS formats it twice (9234 quirk)
+WTRK7  RTWP
+
+* Format one track. In: R3 = sectors. Regs: R0, R2, R4, R9, R10
+HFMT   MOV  R11,R4
+       LI   R2,2              Tries
+HFMT1  MOVB @H00,@HRIMG       DMA address of ID table
+       LI   R0,HIDTAB
+       MOVB R0,@HRIMG+1
+       MOVB @H00,@HRIMG+2
+       LI   R0,>F000
+       BL   @HPREP
+       BL   @HSEL             Select (moves DMA address in)
+       MOVB @HC40,@CMDREG     Format parameters in registers 0-7
+       LI   R9,HGAPD
+       CB   @HFDENS,@H01
+       JNE  HFMT2
+       LI   R9,HGAPS
+HFMT2  MOVB *R9+,@DATREG      Gap 0
+       MOVB *R9+,@DATREG      Gap 1
+       MOVB *R9+,@DATREG      Gap 2
+       MOVB *R9+,@DATREG      Gap 3
+       MOVB @HFSIDE,@DATREG   Head
+       MOVB *R9,@DATREG       Sync size
+       MOV  R3,R0
+       SWPB R0
+       INV  R0
+       MOVB R0,@DATREG        Sector count (one's complement)
+       MOVB @HFD,@DATREG      Sector size multiple
+       MOVB @HC70,R0          Format track
+       BL   @HCMD
+       JEQ  HFMT3
+       DEC  R2
+       JNE  HFMT1
+       B    @DSRERR
+HFMT3  B    *R4
+
+* Is this a 40 track disk in an 80 track drive?
+*  Out: NE if double stepping needed. Regs: R0
+HDBL   MOVB @CURDRV,R0        Get current drive number
+       SRL  R0,8              To LSBy
+       CB   @TRKDRV-1(R0),@H28        40 track drive?
+       JEQ  HDBL1             Yes - EQ
+       CB   @TRACKS,@H50      80 track disk? (EQ if so)
+HDBL1  RT
+
+* Read the next ID field. Out: EQ if good. Regs: R0, R4, R9, R10
+HRDID  MOV  R11,R4
+       LI   R0,>9000
+       BL   @HPREP
+       BL   @HSEL
+       BL   @HCDON
+       MOVB @HC50,R0
+       BL   @HCMD
+       B    *R4
+
+* Wait for the leading edge of the index pulse. Out: EQ if seen.
+*  Regs: R0, R9, R10
+HIDX   CLR  R10
+       LI   R9,8
+HIDX1  MOVB @HC49,@CMDREG     Drive status
+       MOVB @REDREG,R0
+       ANDI R0,>4000          Index?
+       JEQ  HIDX2             No - now wait for it
+       DEC  R10
+       JNE  HIDX1
+       DEC  R9
+       JNE  HIDX1
+       JMP  HIDX4
+HIDX2  CLR  R10
+       LI   R9,8
+HIDX3  MOVB @HC49,@CMDREG
+       MOVB @REDREG,R0
+       ANDI R0,>4000
+       JNE  HIDX5             There it is
+       DEC  R10
+       JNE  HIDX3
+       DEC  R9
+       JNE  HIDX3
+HIDX4  MOV  R11,R11           NE - timed out
+       RT
+HIDX5  CLR  R0
+       MOV  R0,R0             EQ
+       RT
+
+* Fill HRIMG registers 4, 5, 7, 8 and 9.
+*  In: MSBy R0 = retry count (>90 = 6 retries, >F0 = none). Regs: R0, R10
+HPREP  MOVB @HDRV,R10
+       SRL  R10,8
+       ANDI R10,3             Drive 1-4 to 1,2,3,0
+       JNE  HPREP1
+       LI   R10,4
+HPREP1 SOCB @HDBIT-1(R10),R0  Floppy select bit
+       MOVB R0,@HRIMG+7
+       MOVB @HSTPR-1(R10),R0  Step rate
+       CB   @HFDENS,@H01      Single density?
+       JNE  HPREP2            No
+       MOVB R0,R0
+       JEQ  HPREP3
+       SB   @H01,R0           FM doubles step times (as MDOS)
+HPREP3 SOCB @H10,R0           FM bit
+HPREP2 MOVB R0,@HRIMG+8       Mode
+       MOVB @HFSIDE,@HRIMG+4  Head
+       MOVB @TRAK,@HRIMG+5    Cylinder
+       MOVB @HA5,@HRIMG+9
+       RT
+
+* Load registers 0-9 from HRIMG and select the drive.
+*  Out: EQ if good. Regs: R0, R9, R10
+HSEL   MOVB @HC40,@CMDREG     Register pointer to 0
+       LI   R10,HRIMG
+       LI   R9,10
+HSEL1  MOVB *R10+,@DATREG
+       DEC  R9
+       JNE  HSEL1
+       MOVB @HC2C,R0          Select drive (5.25" floppy)
+*  fall into HCMD
+
+* Give 9234 command (MSBy R0) and wait for it to finish.
+*  Out: R0 = termination code bits (EQ if good). Regs: R0, R9, R10
+HCMD   MOVB @STSREG,R10       Clear any old interrupt
+       MOVB R0,@CMDREG
+* Wait for the 9234 to finish. The card is mapped out while waiting, as
+*  MDOS does. Gives up after several seconds.
+HWAIT  MOVB @H00,@MAPPER+6
+       CLR  R10
+       LI   R9,40
+HWAIT1 TB   HINT              Done?
+       JEQ  HWAIT2            Yes
+       DEC  R10
+       JNE  HWAIT1
+       DEC  R9
+       JNE  HWAIT1
+       MOVB @HBA,@MAPPER+6    Timed out
+       SBZ  HCD1
+       SBO  MOTON
+DSRERR LI   R0,2              Hardware error
+       B    @ERROR
+HWAIT2 MOVB @HBA,@MAPPER+6
+       MOVB @STSREG,R0        Interrupt status (clears interrupt)
+       SBZ  HCD1              Data separator back to double density
+       SBO  MOTON             and keep the motor going
+       ANDI R0,>1800          Command termination code
+       RT
+
+* Set the data separator for single density before a read or write.
+*  (MDOS: FM = CD0 0, CD1 1; MFM = CD0 1, CD1 0). HWAIT sets it back.
+HCDON  CB   @HFDENS,@H01      Single density?
+       JNE  HCDON1            No
+       SBZ  MOTON
+       SBO  HCD1
+HCDON1 RT
+
+* Copy waiting sectors from card RAM to memory.
+HFLUSH DATA HFLWS,HFLU1
+HFLU1  MOV  @HPCNT,R0         Anything?
+       JEQ  HFLU9             No
+       LI   R12,>1100
+       SBO  HCARD
+       BL   @HINST
+       CLR  R5                Index side*18+sector
+HFLU2  MOVB @HPEND(R5),R0
+       JEQ  HFLU4
+       MOVB @H00,@HPEND(R5)
+       MOV  R5,R7             Sector
+       CLR  R8                Side 0
+       CI   R7,18
+       JL   HFLU3
+       AI   R7,-18
+       LI   R8,2              Side 1
+HFLU3  SWPB R7                Sector * 256
+       MOV  @HBUFS(R8),R9     DMA address
+       A    R7,R9
+       BL   @HWIN             R0 = window address
+       MOV  @HPBAS(R8),R1     CPU address
+       A    R7,R1
+       LI   R2,16
+       BL   @DSKSUB           Copy 256 bytes
+HFLU4  INC  R5
+       CI   R5,36
+       JL   HFLU2
+       CLR  @HPCNT
+       BL   @HWRST
+HFLU9  RTWP
+
+* Copy one side (SECTRK sectors) from memory to card RAM.
+*  In: HSSIDE = side*2, HSBASE = CPU address of sector 0
+HSTAGE DATA HSTWS,HSTG1
+HSTG1  BLWP @HFLUSH
+       LI   R12,>1100
+       SBO  HCARD
+       BL   @HINST
+       MOV  @HSSIDE,R8
+       MOV  @HSBASE,R5
+       CLR  R4
+       MOVB @SECTRK,R4
+       SRL  R4,8              Sectors per track
+       JEQ  HSTG2
+       CI   R4,18
+       JLE  HSTG3
+HSTG2  LI   R4,18
+HSTG3  CLR  R7                Sector * 256
+HSTG4  MOV  @HBUFS(R8),R9
+       A    R7,R9
+       BL   @HWIN
+       MOV  R0,R1             To card RAM
+       MOV  R5,R0             From memory
+       A    R7,R0
+       LI   R2,16
+       BL   @DSKSUB
+       AI   R7,>0100
+       DEC  R4
+       JNE  HSTG4
+       BL   @HWRST
+       SETO @HSTGV(R8)
+       MOV  R5,@HSTGB(R8)
+       RTWP
+
+* Before a step or format: copy waiting sectors to memory and forget
+*  the data copied for writing. Regs: R11
+HPRE   BLWP @HFLUSH
+       CLR  @HSTGV
+       CLR  @HSTGV+2
+       RT
+
+* Put copy loop in fast RAM. Regs: R0, R1, R2
+HINST  LI   R0,HFCPY
+       LI   R1,DSKSUB
+       LI   R2,HFCLEN
+HINST1 MOVB *R0+,*R1+
+       DEC  R2
+       JNE  HINST1
+       RT
+
+* Map the 1K page holding DMA address R9 into the window.
+*  Out: R0 = CPU address of R9. Regs: R0, R10, R12 (left >1100)
+HWIN   MOV  R9,R10
+       SRL  R10,10            Page
+       SWPB R10
+       LI   R12,HWCRU
+       LDCR R10,5
+       LI   R12,>1100
+       MOV  R9,R0
+       ANDI R0,>03FF
+       AI   R0,HWINA
+       RT
+
+* Put the window page back as MDOS uses it. Regs: R10, R12 (left >1100)
+HWRST  LI   R10,HMDPG
+       LI   R12,HWCRU
+       LDCR R10,5
+       LI   R12,>1100
+       RT
+
+MOVE   MOV  *R11+,R0          Get source
+MOVE1  MOV  *R11+,R1          Get destination
+MOVE2  MOV  *R11+,R2          Get length
+MOVER  MOVB *R0+,*R1+         Move byte
+       DEC  R2                Done?
+       JNE  MOVER             No
+       RT                     Return
+
+       END
